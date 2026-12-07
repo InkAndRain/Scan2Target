@@ -80,6 +80,27 @@ class ScannerHealthMonitor:
                 logger.error(f"[HEALTH] Error in monitor loop: {e}", exc_info=True)
                 await asyncio.sleep(self.check_interval)
     
+    @staticmethod
+    def _available_scanner_uris(expected_uris: set[str]) -> set[str]:
+        available_uris = {scanner["id"] for scanner in ScannerManager().list_devices()}
+        if expected_uris <= available_uris:
+            return available_uris
+
+        # AirScan discovery misses native SANE devices, including many USB scanners.
+        try:
+            result = subprocess.run(
+                ["scanimage", "--formatted-device-list=%d%n"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("SANE device enumeration unavailable: %s", exc)
+        else:
+            if result.returncode == 0:
+                available_uris.update(result.stdout.splitlines())
+        return available_uris
+
     async def _check_scanners(self):
         """Check all registered scanners and update their status."""
         try:
@@ -92,13 +113,11 @@ class ScannerHealthMonitor:
             
             logger.info(f"Checking {len(registered_devices)} registered scanner(s)...")
             
-            # Discover currently available scanners
-            scanner_manager = ScannerManager()
-            available_scanners = await asyncio.to_thread(scanner_manager.list_devices)
-            available_uris = {scanner['id'] for scanner in available_scanners}
-            
-            logger.debug(f"Found {len(available_scanners)} available scanner(s): {available_uris}")
-            
+            available_uris = await asyncio.to_thread(
+                self._available_scanner_uris, {device.uri for device in registered_devices}
+            )
+            logger.debug("Found %s available scanner(s): %s", len(available_uris), available_uris)
+
             # Check each registered device
             for device in registered_devices:
                 was_online = self._scanner_status.get(device.uri, {}).get('online', False)
@@ -157,9 +176,7 @@ class ScannerHealthMonitor:
         """
         try:
             logger.info(f"[HEALTH] Checking scanner: {uri}")
-            scanner_manager = ScannerManager()
-            available_scanners = await asyncio.to_thread(scanner_manager.list_devices)
-            available_uris = {scanner['id'] for scanner in available_scanners}
+            available_uris = await asyncio.to_thread(self._available_scanner_uris, {uri})
             
             is_online = uri in available_uris
             
