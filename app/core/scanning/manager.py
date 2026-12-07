@@ -113,6 +113,48 @@ class ScannerManager:
     def list_jobs(self) -> List[JobRecord]:
         return JobManager().list_jobs(job_type="scan")
 
+    @staticmethod
+    def resolve_feeder_source(device_id: str, source: str) -> str:
+        """Resolve the generic ADF choice against the backend's advertised values."""
+        if source != "ADF":
+            return source
+
+        try:
+            result = subprocess.run(
+                ["scanimage", "-d", device_id, "-A"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.debug("Could not query scan sources for %s: %s", device_id, exc)
+            return source
+        if result.returncode != 0:
+            return source
+
+        match = re.search(
+            r"^\s*--source[ \t]+([^\r\n]+?)(?:[ \t]+\[([^\]\r\n]*)\])?[ \t]*$",
+            result.stdout,
+            re.MULTILINE,
+        )
+        if not match:
+            return source
+
+        choices = [choice.strip() for choice in match.group(1).split("|")]
+        if source in choices:
+            return source
+
+        feeders = [
+            choice for choice in choices
+            if re.search(r"\b(?:ADF|(?:automatic )?document feeder)\b", choice, re.IGNORECASE)
+        ]
+        if match.group(2) in feeders:
+            return match.group(2)
+        return next(
+            (choice for choice in feeders if not re.search(r"\b(?:back|rear|duplex)\b", choice, re.IGNORECASE)),
+            feeders[0] if feeders else source,
+        )
+
     def capture_pages(
         self,
         device_id: str,
@@ -129,7 +171,7 @@ class ScannerManager:
         work_dir = Path(tempfile.mkdtemp(prefix="scan2target-capture-"))
         try:
             profile = self.resolve_profile(profile_id)
-            scan_source = source or profile.get("source", "Flatbed")
+            scan_source = self.resolve_feeder_source(device_id, source or profile.get("source", "Flatbed"))
             common = [
                 "scanimage",
                 "--device-name",
@@ -277,8 +319,9 @@ class ScannerManager:
             temp_dir.mkdir(parents=True, exist_ok=True)
             persistent_dir = get_settings().data_dir / "scans"
             persistent_dir.mkdir(parents=True, exist_ok=True)
-            source = source_override or profile.get("source", "Flatbed")
-            if bool(profile.get("batch_scan")) and source.lower().startswith("adf"):
+            requested_source = source_override or profile.get("source", "Flatbed")
+            source = self.resolve_feeder_source(device_id, requested_source)
+            if bool(profile.get("batch_scan")) and requested_source.lower().startswith("adf"):
                 scanned_files = self._scan_adf_batch(
                     job_id, device_id, profile, source, temp_dir, filename_prefix
                 )

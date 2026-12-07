@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+import pytest
 
 
 def test_capture_pages_returns_complete_adf_stack(monkeypatch):
@@ -41,7 +42,15 @@ def test_capture_pages_returns_complete_adf_stack(monkeypatch):
     assert calls == [("sane:test", "document_300", "ADF", True)]
 
 
-def test_capture_pages_scans_exactly_one_adf_page(monkeypatch):
+@pytest.mark.parametrize(
+    ("source_options", "expected_source"),
+    [
+        ("Flatbed|ADF [Flatbed]", "ADF"),
+        ("ADF Front|ADF Back|ADF Duplex [ADF Front]", "ADF Front"),
+        ("Flatbed|ADF Duplex|Automatic Document Feeder [Flatbed]", "Automatic Document Feeder"),
+    ],
+)
+def test_capture_pages_scans_exactly_one_adf_page(monkeypatch, source_options, expected_source):
     from core.scanning import manager
 
     scanned = BytesIO()
@@ -54,7 +63,10 @@ def test_capture_pages_scans_exactly_one_adf_page(monkeypatch):
         lambda _self, _profile_id: {"dpi": 200, "color_mode": "Gray", "quality": 80},
     )
 
-    def run(command, *, stdout, stderr, timeout):
+    def run(command, *, timeout, stdout=None, stderr=None, capture_output=False, text=False):
+        if command[-1] == "-A":
+            assert capture_output and text
+            return SimpleNamespace(returncode=0, stdout=f"  --source {source_options}\n")
         commands.append(command)
         stdout.write(scanned.getvalue())
         return SimpleNamespace(returncode=0, stderr=b"")
@@ -70,7 +82,7 @@ def test_capture_pages_scans_exactly_one_adf_page(monkeypatch):
     assert len(pages) == 1
     assert pages[0].startswith("data:image/jpeg;base64,")
     assert "--source" in commands[0]
-    assert commands[0][commands[0].index("--source") + 1] == "ADF"
+    assert commands[0][commands[0].index("--source") + 1] == expected_source
     assert not any(argument.startswith("--batch") for argument in commands[0])
 
 
